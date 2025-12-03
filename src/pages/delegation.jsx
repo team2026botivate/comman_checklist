@@ -662,29 +662,274 @@ function DelegationDataPage() {
     try {
       setLoading(true);
       setError(null);
-
-      // Parallel fetch both sheets for better performance
-      // UPDATED: Use lowercase sheet names
+  
+      const sheetName = CONFIG.SOURCE_SHEET_NAME;
+      const fetchUrl = `${CONFIG.APPS_SCRIPT_URL}?sheet=${sheetName}&action=fetch`;
+      
+      console.log("Fetching from:", fetchUrl);
+  
+      // Fetch both sheets in parallel
       const [mainResponse, historyResponse] = await Promise.all([
+        fetch(fetchUrl),
         fetch(
-          `${CONFIG.APPS_SCRIPT_URL}?sheet=${CONFIG.SOURCE_SHEET_NAME.toLowerCase()}&action=fetch`
-        ),
-        fetch(
-          `${CONFIG.APPS_SCRIPT_URL}?sheet=${CONFIG.TARGET_SHEET_NAME.toLowerCase()}&action=fetch`
+          `${CONFIG.APPS_SCRIPT_URL}?sheet=${CONFIG.TARGET_SHEET_NAME}&action=fetch`
         ).catch(() => null),
       ]);
-
+  
       if (!mainResponse.ok) {
         throw new Error(`Failed to fetch data: ${mainResponse.status}`);
       }
-
-      // Rest of the code remains same...
+  
+      // ===== MAIN SHEET PROCESSING (Checklist style) =====
+      const text = await mainResponse.text();
+      let data;
+      
+      try {
+        data = JSON.parse(text);
+      } catch (parseError) {
+        const jsonStart = text.indexOf("{");
+        const jsonEnd = text.lastIndexOf("}");
+        if (jsonStart !== -1 && jsonEnd !== -1) {
+          const jsonString = text.substring(jsonStart, jsonEnd + 1);
+          data = JSON.parse(jsonString);
+        } else {
+          throw new Error("Invalid JSON response from server");
+        }
+      }
+  
+      console.log("Main Response received:", data);
+  
+      // Handle different response structures
+      let rows = [];
+      
+      if (data.table && data.table.rows) {
+        console.log("Found table.rows format");
+        rows = data.table.rows;
+      } else if (Array.isArray(data)) {
+        console.log("Found array format");
+        rows = data;
+      } else if (data.values) {
+        console.log("Found values format");
+        rows = data.values.map((row) => ({
+          c: row.map((val) => ({ v: val })),
+        }));
+      } else if (data.data) {
+        console.log("Found data format");
+        rows = data.data.map((row) => ({
+          c: row.map((val) => ({ v: val })),
+        }));
+      }
+  
+      console.log("Total rows found:", rows.length);
+  
+      const pendingTasks = [];
+      const historyTasks = [];
+  
+      // Get current username
+      const currentUsername = username || sessionStorage.getItem("username");
+      const currentUserRole = userRole || sessionStorage.getItem("role");
+  
+      // Process each row
+      rows.forEach((row, rowIndex) => {
+        if (rowIndex === 0) return; // Skip header row
+        
+        let rowValues = [];
+        
+        // Extract values based on format
+        if (row.c) {
+          // Table format: {c: [{v: value}, {v: value}, ...]}
+          rowValues = row.c.map((cell) =>
+            cell && cell.v !== undefined ? cell.v : ""
+          );
+        } else if (Array.isArray(row)) {
+          // Array format: [value1, value2, ...]
+          rowValues = row;
+        } else {
+          return; // Skip invalid rows
+        }
+  
+        // Get assigned user from column E (index 4)
+        const assignedTo = rowValues[4] || "Unassigned";
+        
+        // ✅ USER FILTER - Show only user's tasks (unless admin)
+        const isUserMatch =
+          currentUserRole === "admin" ||
+          assignedTo.toLowerCase() === currentUsername.toLowerCase();
+        
+        if (!isUserMatch) return; // Skip rows not for this user
+  
+        // Google Sheets row index (1-based, accounting for header)
+        const googleSheetsRowIndex = rowIndex + 1;
+        
+        // Create stable unique ID
+        const taskId = rowValues[1] || ""; // Column B - Task ID
+        const stableId = taskId
+          ? `task_${taskId}_${googleSheetsRowIndex}`
+          : `row_${googleSheetsRowIndex}_${Math.random().toString(36).substring(2, 15)}`;
+  
+        // Create row data object
+        const rowData = {
+          _id: stableId,
+          _rowIndex: googleSheetsRowIndex,
+          _taskId: taskId,
+        };
+  
+        // Column mapping - Updated to match your requirements
+        const columnHeaders = [
+          { id: "col0", label: "Timestamp", type: "datetime" },
+          { id: "col1", label: "Task ID", type: "string" },
+          { id: "col2", label: "Department", type: "string" },
+          { id: "col3", label: "Given By", type: "string" },
+          { id: "col4", label: "Name", type: "string" },
+          { id: "col5", label: "Task Description", type: "string" },
+          { id: "col6", label: "Task Start Date", type: "datetime" },
+          { id: "col7", label: "Frequency", type: "string" },
+          { id: "col8", label: "Enable Reminders", type: "string" },
+          { id: "col9", label: "Require Attachment", type: "string" },
+          { id: "col10", label: "Column K", type: "datetime" },           // Column K
+          { id: "col11", label: "Column L (Status)", type: "string" },   // Column L
+          { id: "col12", label: "Column M (Remarks)", type: "string" },  // Column M
+          { id: "col13", label: "Column N (Image)", type: "string" },    // Column N
+          { id: "col14", label: "Column O", type: "string" },
+          { id: "col15", label: "Column P", type: "string" },
+          { id: "col16", label: "Column Q", type: "string" },
+          { id: "col17", label: "Color Code", type: "string" },          // Column R
+        ];
+  
+        // Map values to column headers
+        columnHeaders.forEach((header, index) => {
+          const cellValue = rowValues[index];
+          
+          if (header.type === "datetime" || header.type === "date") {
+            rowData[header.id] = cellValue
+              ? parseGoogleSheetsDateTime(String(cellValue))
+              : "";
+          } else {
+            rowData[header.id] = cellValue !== null ? cellValue : "";
+          }
+        });
+  
+        // ✅ CORRECT LOGIC FOR DELEGATION SHEET:
+        // PENDING: Column K not null + Column L null
+        // If both K and L are not null, row disappears from pending (will be in DELEGATION DONE sheet)
+        const columnK = rowValues[10]; // Column K (col10) - Planned Date
+        const columnL = rowValues[11]; // Column L (col11) - Status
+        
+        const hasColumnK = !isEmpty(columnK);
+        const hasColumnL = !isEmpty(columnL);
+        
+        // Debug logging for first few rows
+        if (rowIndex <= 3) {
+          console.log(`Row ${rowIndex}:`, {
+            taskId: rowValues[1],
+            columnK: columnK,
+            columnL: columnL,
+            hasK: hasColumnK,
+            hasL: hasColumnL,
+            decision: hasColumnK && !hasColumnL ? 'PENDING' : 'SKIP'
+          });
+        }
+        
+        // ONLY ADD TO PENDING if K is not null AND L is null
+        if (hasColumnK && !hasColumnL) {
+          pendingTasks.push(rowData);
+        }
+        // If K is null OR L is not null, skip (won't show in pending)
+        // History will come from DELEGATION DONE sheet only
+      });
+  
+      console.log("Pending tasks:", pendingTasks.length);
+      console.log("History tasks:", historyTasks.length);
+  
+      // ===== HISTORY SHEET PROCESSING =====
+      if (historyResponse && historyResponse.ok) {
+        const historyText = await historyResponse.text();
+        let historyData;
+        
+        try {
+          historyData = JSON.parse(historyText);
+        } catch (parseError) {
+          console.warn("Failed to parse history response");
+          historyData = { table: { rows: [] } };
+        }
+  
+        let historyRows = [];
+        
+        if (historyData.table && historyData.table.rows) {
+          historyRows = historyData.table.rows;
+        } else if (Array.isArray(historyData)) {
+          historyRows = historyData;
+        } else if (historyData.values) {
+          historyRows = historyData.values.map((row) => ({
+            c: row.map((val) => ({ v: val })),
+          }));
+        }
+  
+        historyRows.forEach((row, rowIndex) => {
+          if (rowIndex === 0) return; // Skip header
+          
+          let rowValues = [];
+          
+          if (row.c) {
+            rowValues = row.c.map((cell) =>
+              cell && cell.v !== undefined ? cell.v : ""
+            );
+          } else if (Array.isArray(row)) {
+            rowValues = row;
+          } else {
+            return;
+          }
+  
+          // Get username from history (Column H)
+          const historyUsername = rowValues[7] || "";
+          
+          // Filter history by user
+          const isUserMatch =
+            currentUserRole === "admin" ||
+            historyUsername.toLowerCase() === currentUsername.toLowerCase();
+          
+          if (!isUserMatch) return;
+  
+          const taskId = rowValues[1] || "";
+          const googleSheetsRowIndex = rowIndex + 1;
+          const stableId = taskId
+            ? `history_${taskId}_${googleSheetsRowIndex}`
+            : `history_row_${googleSheetsRowIndex}_${Math.random().toString(36).substring(2, 15)}`;
+  
+          const historyRowData = {
+            _id: stableId,
+            _rowIndex: googleSheetsRowIndex,
+            _taskId: taskId,
+            col0: parseGoogleSheetsDateTime(rowValues[0] || ""), // Timestamp
+            col1: rowValues[1] || "", // Task ID
+            col2: rowValues[2] || "", // Status
+            col3: parseGoogleSheetsDateTime(rowValues[3] || ""), // Next Target Date
+            col4: rowValues[4] || "", // Remarks
+            col5: rowValues[5] || "", // Image URL
+            col7: rowValues[7] || "", // Username
+            col8: rowValues[8] || "", // Task Description
+            col9: rowValues[9] || "", // Given By
+          };
+  
+          historyTasks.push(historyRowData);
+        });
+  
+        console.log("Total history (combined):", historyTasks.length);
+      }
+  
+      // Update state
+      setAccountData(pendingTasks);
+      setHistoryData(historyTasks);
+      setLoading(false);
+  
     } catch (error) {
       console.error("Error fetching sheet data:", error);
       setError("Failed to load account data: " + error.message);
+      setAccountData([]);
+      setHistoryData([]);
       setLoading(false);
     }
-  }, [parseGoogleSheetsDateTime, parseGoogleSheetsDate, isEmpty]);
+  }, [parseGoogleSheetsDateTime, isEmpty, username, userRole]);
   useEffect(() => {
     fetchSheetData();
   }, [fetchSheetData]);
