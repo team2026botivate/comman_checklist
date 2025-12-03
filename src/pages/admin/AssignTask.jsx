@@ -647,7 +647,7 @@ const priorities = [
     }
   };
 
-  // UPDATED: handleSubmit function with department-specific sheet logic
+  
   const handleSubmit = async (e) => {
     e.preventDefault();
     setIsSubmitting(true);
@@ -678,7 +678,6 @@ const priorities = [
         submitSheetName = "Unique";
       }
 
-      // console.log(`Selected department: ${formData.department}`);
       // console.log(`Target sheet: ${submitSheetName}`);
 
       // Get the last task ID from the appropriate sheet

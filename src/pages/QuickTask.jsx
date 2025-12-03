@@ -142,9 +142,19 @@ const fetchChecklistData = useCallback(async () => {
 
     // Use the user's specific sheet configuration from login data
     const userSheetId = sessionStorage.getItem("userSheetId");
-    const checklistUrl = `https://docs.google.com/spreadsheets/d/${userSheetId}/gviz/tq?tqx=out:json&sheet=${CONFIG.CHECKLIST_SHEET}`;
     
-    const response = await fetch(checklistUrl);
+    // ✅ ADD CACHE BUSTER - timestamp add karke har baar unique URL banao
+    const cacheBuster = `&cacheBuster=${Date.now()}`;
+    const checklistUrl = `https://docs.google.com/spreadsheets/d/${userSheetId}/gviz/tq?tqx=out:json&sheet=${CONFIG.CHECKLIST_SHEET}${cacheBuster}`;
+    
+    const response = await fetch(checklistUrl, {
+      // ✅ ADD CACHE HEADERS
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache'
+      }
+    });
     const text = await response.text();
 
     const jsonStart = text.indexOf("{");
@@ -228,7 +238,6 @@ const fetchChecklistData = useCallback(async () => {
     setLoading(false);
   }
 }, [currentUser, userRole, userLoading]);
-
 
 
 
@@ -345,42 +354,47 @@ const submitSelectedTasks = async () => {
     const seconds = String(now.getSeconds()).padStart(2, '0');
     const currentTimestamp = `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`;
 
-// ✅ Name change detection code - submitSelectedTasks function me
-for (const taskId of selectedRows) {
-  const editedTask = editedData[taskId];
-  const originalTask = filteredChecklistTasks.find(t => t._id === taskId);
-  
-  // Check if Name field was changed
-  if (editedTask.Name && originalTask.Name !== editedTask.Name) {
-    const oldName = originalTask.Name;
-    const newName = editedTask.Name;
-    
-    console.log(`Name changed from "${oldName}" to "${newName}"`);
-    
-    // Call Apps Script
-    const updateChecklistUrl = `${userAppScriptUrl}?action=updateChecklistNames`;
-    
-    const response = await fetch(updateChecklistUrl, {
-      method: 'POST',
+    // ✅ Name change detection code
+    for (const taskId of selectedRows) {
+      const editedTask = editedData[taskId];
+      const originalTask = filteredChecklistTasks.find(t => t._id === taskId);
+      
+      // Check if Name field was changed
+      if (editedTask && originalTask && editedTask.Name && originalTask.Name !== editedTask.Name) {
+        const oldName = originalTask.Name;
+        const newName = editedTask.Name;
+        
+        console.log(`Name changed from "${oldName}" to "${newName}"`);
+        
+        // Call Apps Script
+        const updateChecklistUrl = `${userAppScriptUrl}?action=updateChecklistNames`;
+        
+        const response = await fetch(updateChecklistUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams({
+            oldName: oldName,
+            newName: newName
+          })
+        });
+        
+        const result = await response.json();
+        console.log("Update result:", result);
+      }
+    }
+
+    // ✅ Fetch last Task ID with cache buster
+    const cacheBuster = `&cacheBuster=${Date.now()}`;
+    const sheetUrl = `https://docs.google.com/spreadsheets/d/${userSheetId}/gviz/tq?tqx=out:json&sheet=Unique${cacheBuster}`;
+    const sheetResponse = await fetch(sheetUrl, {
+      cache: 'no-store',
       headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({
-        oldName: oldName,
-        newName: newName
-      })
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache'
+      }
     });
-    
-    const result = await response.json();
-    console.log("Update result:", result);
-  }
-}
-
-
-
-    // ✅ Existing code continues - Fetch last Task ID
-    const sheetUrl = `https://docs.google.com/spreadsheets/d/${userSheetId}/gviz/tq?tqx=out:json&sheet=Unique`;
-    const sheetResponse = await fetch(sheetUrl);
     const sheetText = await sheetResponse.text();
     
     const jsonStart = sheetText.indexOf("{");
@@ -450,12 +464,21 @@ for (const taskId of selectedRows) {
       throw new Error(result.error || "Server returned error");
     }
 
+    // ✅ CLEAR STATE FIRST
     setSelectedRows(new Set());
     setEditingRows(new Set());
     setEditedData({});
+    
+    // ✅ Show success message immediately
+    alert(`✅ Successfully submitted ${tasksToSubmit.length} task(s)! Refreshing data...`);
+    
+    // ✅ ADD DELAY before fetching to ensure Google Sheets updates
+    await new Promise(resolve => setTimeout(resolve, 2000)); // 2 second delay
+    
+    // ✅ FORCE REFRESH with cache buster
     await fetchChecklistData();
     
-    alert(`✅ Successfully submitted ${tasksToSubmit.length} task(s)!`);
+    console.log("Data refreshed successfully!");
     
   } catch (error) {
     console.error('Submission error:', error);
